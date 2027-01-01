@@ -154,8 +154,8 @@ test('the copied report matches what happened', async ({ page }) => {
   expect(line(report, 'Notes received')).toBe('Notes received: 2')
   expect(line(report, 'Channels seen')).toBe('Channels seen: 1, 2')
   expect(line(report, 'Velocity')).toBe('Velocity: lowest 12, highest 110')
-  expect(line(report, 'Play a note')).toBe('Play a note: Heard it')
-  expect(line(report, 'Play 4 clicks')).toBe('Play 4 clicks: played, no answer given')
+  expect(line(report, 'Play a note')).toBe('Play a note: Heard it (output: Roland Digital Piano)')
+  expect(line(report, 'Play 4 clicks')).toBe('Play 4 clicks: played, no answer given (output: Roland Digital Piano)')
 })
 
 for (const how of ['refuses', 'never answers'] as const) {

@@ -17,6 +17,9 @@ async function notes(page: Page, stamps: Stamp[]) {
   }, stamps)
   return copyResults(page)
 }
+const CLOSE =
+  'Verdict: close (within a few ms of arriving. Cannot tell if the browser stamped the key press or the arrival)'
+
 const many = (n: number, f: (i: number) => Stamp): Stamp[] => Array.from({ length: n }, (_, i) => f(i))
 
 test.describe('time stamps that are plainly bad are not called good', () => {
@@ -38,28 +41,30 @@ test.describe('time stamps that are plainly bad are not called good', () => {
 test('half of the notes without a stamp is not "good"', async ({ page }) => {
   await open(page)
   const report = await notes(page, many(20, (i) => (i % 2 ? 'none' : { late: 3 })))
-  expect(line(report, 'Verdict')).not.toBe('Verdict: good')
+  expect(line(report, 'Verdict')).toBe('Verdict: partly-missing (some notes have no time stamp)')
 })
 
 // Safari rounds performance.now() to 1 ms. A browser that only stamps on arrival then gives
 // differences of 0 ms, and now and then 1 ms.
-test('stamp-on-arrival on a 1 ms clock is not reported as "Stamped on arrival: no"', async ({ page }) => {
+test('stamp-on-arrival on a 1 ms clock: the page says it cannot tell', async ({ page }) => {
   await open(page)
   const report = await notes(page, many(20, (i) => ({ late: i % 7 === 0 ? 1 : 0 })))
-  expect(line(report, 'Stamped on arrival')).not.toBe('Stamped on arrival: no')
+  expect(line(report, 'Verdict')).toBe(CLOSE)
+  expect(report).not.toContain('Stamped on arrival')
+  await expect(page.locator('#stamps')).toContainText('Cannot tell')
 })
 
-test('stamp-on-arrival with 0.3 ms of handling time is not reported as "no"', async ({ page }) => {
+test('stamp-on-arrival with 0.3 ms of handling time: the page says it cannot tell', async ({ page }) => {
   await open(page)
   const report = await notes(page, many(20, (i) => ({ late: i % 5 === 0 ? 0.3 : 0.02 })))
-  expect(line(report, 'Stamped on arrival')).not.toBe('Stamped on arrival: no')
+  expect(line(report, 'Verdict')).toBe(CLOSE)
+  expect(report).not.toContain('Stamped on arrival')
 })
 
-test('stamps the page itself says were made on arrival are not also called "good"', async ({ page }) => {
+test('stamps made on arrival are "close", never "good"', async ({ page }) => {
   await open(page)
-  const report = await notes(page, many(20, () => 'now'))
-  expect(line(report, 'Stamped on arrival')).toContain('yes')
-  expect(line(report, 'Verdict')).not.toBe('Verdict: good')
+  const report = await notes(page, many(20, () => ({ late: 0 })))
+  expect(line(report, 'Verdict')).toBe(CLOSE)
 })
 
 test('a Connect that never answers is not reported as "Not tested"', async ({ page }) => {
@@ -67,7 +72,7 @@ test('a Connect that never answers is not reported as "Not tested"', async ({ pa
   await page.goto('/')
   await page.locator('#connect').click()
   await expect(page.locator('#connect')).toHaveText('Connecting...')
-  expect(line(await copyResults(page), 'Connect:')).not.toBe('Connect: Not tested')
+  expect(line(await copyResults(page), 'Connect:')).toBe('Connect: tried, no answer')
 })
 
 test('the Roland plugged in after Connect takes over from the computer synth', async ({ page }) => {
@@ -91,7 +96,7 @@ test('an answer is reported with the output it was heard on', async ({ page }) =
   await page.getByRole('button', { name: 'Heard it' }).click()
   await page.getByRole('button', { name: /Roland/ }).click()
   const report = await copyResults(page)
-  expect(line(report, 'Play a note')).toContain('Wavetable')
+  expect(line(report, 'Play a note')).toBe('Play a note: Heard it (output: Microsoft GS Wavetable Synth)')
 })
 
 test('a send that fails is not reported as "Not tested"', async ({ page }) => {
@@ -104,7 +109,8 @@ test('a send that fails is not reported as "Not tested"', async ({ page }) => {
   })
   await page.locator('#play-note').click()
   await expect(page.locator('#problem')).toContainText('could not be sent')
-  expect(line(await copyResults(page), 'Play a note')).not.toBe('Play a note: Not tested')
+  expect(line(await copyResults(page), 'Play a note')).toBe('Play a note: failed to send (output: Roland Digital Piano)')
+  await expect(page.locator('#note-answers')).toBeHidden()
 })
 
 test('notes already received stay in the report when Look again fails', async ({ page }) => {
@@ -114,7 +120,14 @@ test('notes already received stay in the report when Look again fails', async ({
     navigator.requestMIDIAccess = () => Promise.reject(new DOMException('gone', 'InvalidStateError'))
   })
   await connect(page)
-  expect(line(await copyResults(page), 'Notes received')).toBe('Notes received: 1')
+  // First prove that the second Connect really failed, or this test checks nothing.
+  await expect(page.locator('#problem')).toContainText('gone')
+  const report = await copyResults(page)
+  expect(line(report, 'Notes received')).toBe('Notes received: 1')
+  expect(line(report, 'Connect:')).toBe('Connect: failed, unknown (gone). It worked earlier in this visit')
+  expect(report).toContain('- Roland Digital Piano')
+  await emit(page, [0x90, 62, 64])
+  await expect(page.locator('#note-name')).toHaveText('D4')
 })
 
 test('changing output within a second of Play a note leaves no note sounding', async ({ page }) => {
@@ -132,4 +145,12 @@ test('jittery stamps are not called "other-clock" (shown as "steady")', async ({
   await open(page)
   const report = await notes(page, many(20, (i) => ({ late: 50 + ((i * 13) % 51) })))
   expect(line(report, 'Verdict')).not.toBe('Verdict: other-clock')
+})
+
+// A browser that stamps on arrival, with one note our code picked up 6 ms later. The other 19
+// still say nothing about the key press, so one note must not turn "cannot tell" into "good".
+test('one slower note among stamps made on arrival does not make them "good"', async ({ page }) => {
+  await open(page)
+  const report = await notes(page, many(20, (i) => ({ late: i === 0 ? 6 : 0.05 })))
+  expect(line(report, 'Verdict')).toBe(CLOSE)
 })

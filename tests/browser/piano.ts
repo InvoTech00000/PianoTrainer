@@ -18,7 +18,8 @@ export const PIANO: FakePort[] = [
 
 export interface FakeOptions {
   ports?: FakePort[]
-  mode?: 'ok' | 'none' | 'denied' | 'hang'
+  /** 'late': each request waits until the test calls answer(). */
+  mode?: 'ok' | 'none' | 'denied' | 'hang' | 'late'
   /** An old add-on: no open(), no clear(). */
   old?: boolean
 }
@@ -40,6 +41,7 @@ export async function fakePiano(page: Page, options: FakeOptions = {}) {
       const sent: unknown[] = []
       const inputs = new Map<string, any>()
       const outputs = new Map<string, any>()
+      const pending: { resolve: (a: unknown) => void; reject: (e: unknown) => void }[] = []
       const access: any = { inputs, outputs, onstatechange: null }
       const add = (p: any) => {
         const port: any = {
@@ -64,9 +66,11 @@ export async function fakePiano(page: Page, options: FakeOptions = {}) {
       } else {
         Object.defineProperty(navigator, 'requestMIDIAccess', {
           configurable: true,
+          writable: true,
           value: () => {
             w.__piano.requests++
             if (mode === 'hang') return new Promise(() => {})
+            if (mode === 'late') return new Promise((resolve, reject) => pending.push({ resolve, reject }))
             if (mode === 'denied') return Promise.reject(new DOMException('Permission denied', 'SecurityError'))
             return Promise.resolve(access)
           },
@@ -75,6 +79,11 @@ export async function fakePiano(page: Page, options: FakeOptions = {}) {
       w.__piano = {
         sent,
         requests: 0,
+        /** Answers the nth request (from 0) made in 'late' mode. */
+        answer(n: number, ok: boolean) {
+          if (ok) pending[n]!.resolve(access)
+          else pending[n]!.reject(new DOMException('Permission denied', 'SecurityError'))
+        },
         emit(data: number[], stamp: any = 'now', id = 'in1') {
           const port = inputs.get(id)
           if (!port?.onmidimessage) return false
