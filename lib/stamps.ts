@@ -11,7 +11,7 @@ const VERDICT_TEXT = {
   'partly-missing': 'some notes have no time stamp',
   'other-clock': 'steady, but off by a fixed amount',
   unreliable: 'the time stamps cannot be trusted',
-  close: 'within a few ms of arriving. Cannot tell if the browser stamped the key press or the arrival',
+  close: 'usually within a few ms of arriving. Cannot tell if the browser stamped the key press or the arrival',
   good: 'made before the note reached the page',
   late: 'notes reach the page late, or the stamps are off',
 }
@@ -45,7 +45,7 @@ function judge(
   if (median < -1 || median > 1000) return max - min < 60 ? 'other-clock' : 'unreliable'
   if (min < -1) return 'unreliable'
   // The 95th percentile, not the worst note: one slow note must not decide a whole run.
-  if (median > 30 || p95 >= 100) return 'late'
+  if (p95 > 30) return 'late'
   return median < 5 ? 'close' : 'good'
 }
 
@@ -59,8 +59,8 @@ export function summariseStamps(samples: readonly StampSample[]): StampSummary {
   const median = late.length === 0 ? null : late.length % 2 ? late[half]! : (late[half - 1]! + late[half]!) / 2
   const min = late[0] ?? null
   const max = late[late.length - 1] ?? null
-  // With no stamps at all, the count rules answer before the numbers are read.
   const p95 = late[Math.ceil((late.length * 95) / 100) - 1] // nearest rank
+  // With no stamps at all, the count rules answer before the numbers are read.
   const verdict = judge(count, missing, median ?? 0, min ?? 0, max ?? 0, p95 ?? 0)
 
   return { count, missing, median, min, max, verdict }

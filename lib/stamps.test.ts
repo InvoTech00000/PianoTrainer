@@ -53,26 +53,26 @@ describe('summariseStamps', () => {
     expect(verdict([...Array(199).fill(1), 120])).toBe('close')
   })
 
-  it('says good from a median of 5 to 30 with the 95th percentile under 100', () => {
+  it('says good from a median of 5 with the 95th percentile up to 30', () => {
     expect(verdict(ten(() => 5))).toBe('good')
-    expect(verdict(ten((i) => (i === 0 ? 99 : 30)))).toBe('good')
+    expect(verdict(ten(() => 30))).toBe('good')
     expect(verdict([...Array(19).fill(10), 500])).toBe('good')
   })
 
-  it('says late for a median over 30, or a 95th percentile of 100 or more', () => {
+  it('says late when the 95th percentile is over 30', () => {
+    expect(verdict([...Array(11).fill(1), ...Array(9).fill(90)])).toBe('late')
     expect(verdict(ten(() => 30.1))).toBe('late')
     expect(verdict(ten((i) => 50 + i * 5))).toBe('late')
     // Nearest rank: of 20 notes the 95th percentile is the 19th.
-    expect(verdict([...Array(18).fill(10), 100, 100])).toBe('late')
-    expect(verdict([...Array(18).fill(1), 100, 100])).toBe('late')
-    expect(verdict(ten((i) => (i === 0 ? 100 : 10)))).toBe('late')
+    expect(verdict([...Array(18).fill(1), 31, 31])).toBe('late')
+    expect(verdict([...Array(19).fill(1), 31])).toBe('close')
   })
 })
 
 describe('verdictLine', () => {
   it('puts the word and its plain sentence together', () => {
     expect(verdictLine('close')).toBe(
-      'close (within a few ms of arriving. Cannot tell if the browser stamped the key press or the arrival)',
+      'close (usually within a few ms of arriving. Cannot tell if the browser stamped the key press or the arrival)',
     )
     expect(verdictLine('other-clock')).toBe('other-clock (steady, but off by a fixed amount)')
     expect(verdictLine('good')).toBe('good (made before the note reached the page)')
