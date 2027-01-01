@@ -27,6 +27,9 @@ export function problemMessage(problem: MidiProblem, platform: Platform, detail 
   }
 }
 
+export const NO_ANSWER_MESSAGE =
+  'No answer yet. If the browser asked to use MIDI, allow it. If not, reload the page.'
+
 export function noDevicesMessage(platform: Platform): string {
   const driver = platform === 'windows' ? ' Also check that the Roland USB driver is installed.' : ''
   return `Connected, but no piano was found. Check that the piano is on and the USB cable is in.${driver}`

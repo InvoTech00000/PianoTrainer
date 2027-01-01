@@ -1,33 +1,35 @@
 import '../styles/app.css'
 import type { ConnectResult, MidiDevice, PianoNote } from '../types/contract'
 import { countInDatabase, countInStorage, type MemoryResult } from '../lib/memory'
-import { noDevicesMessage, platformOf, problemMessage } from '../lib/messages'
+import { NO_ANSWER_MESSAGE, noDevicesMessage, platformOf, problemMessage } from '../lib/messages'
 import { createWebMidiLink } from '../lib/midi/web-midi'
 import { noteName } from '../lib/notes'
-import { buildReport, isEcho, type SentNote } from '../lib/report'
-import { summariseStamps, type StampVerdict } from '../lib/stamps'
+import { chooseOutput } from '../lib/outputs'
+import { buildReport, isEcho, type SentNote, type SoundTry } from '../lib/report'
+import { summariseStamps, verdictLine } from '../lib/stamps'
 
 const NOTE_ANSWERS = ['Heard it', 'Nothing']
 const CLICK_ANSWERS = ['Four even clicks', 'All at once or uneven', 'Nothing']
-const VERDICTS: Record<StampVerdict, string> = {
-  'not-enough': 'not enough yet, play at least 10 notes',
-  missing: 'missing, the browser gives none',
-  good: 'good',
-  'other-clock': 'steady, but counted on another clock',
-  unreliable: 'unreliable',
-}
 
 const link = createWebMidiLink()
 const platform = platformOf(navigator.userAgent, navigator.maxTouchPoints || 0)
 
+/** How long a Connect may take before the page says there is no answer. */
+const ANSWER_WAIT = 10_000
+
 let connection: ConnectResult | null = null
-let connecting = false
+let everConnected = false
+/** A Connect is out, and `slow` once it has taken too long. */
+let waiting = false
+let slow = false
+let attempts = 0
+let slowTimer: number | undefined
 let chosen: string | null = null
+/** The output the person tapped, if they did. */
+let picked: string | null = null
 let sendFailed = false
-let notePlayed = false
-let noteHeard: string | null = null
-let clicksPlayed = false
-let clicksHeard: string | null = null
+let noteTry: SoundTry | null = null
+let clicksTry: SoundTry | null = null
 let localStore: MemoryResult | null = null
 let database: MemoryResult | null = null
 const received: PianoNote[] = []
@@ -104,17 +106,14 @@ const usable = (d: MidiDevice) => d.kind === 'output' && d.connected && !d.probl
 
 function renderDevices() {
   const devices = link.devices()
-  const outputs = devices.filter(usable)
-  if (!outputs.some((d) => d.id === chosen)) {
-    chosen = (outputs.find((d) => /roland|fp-?30/i.test(d.name)) ?? outputs[0])?.id ?? null
-  }
+  chosen = chooseOutput(devices, picked)
 
   const box = el('devices')
   const focused = (document.activeElement as HTMLElement | null)?.dataset.output
   box.replaceChildren()
 
-  if (connecting) box.append(make('p', 'Looking for the piano...', 'muted'))
-  else if (!connection?.ok) box.append(make('p', 'Connect to see what is plugged in.', 'muted'))
+  if (waiting && !slow) box.append(make('p', 'Looking for the piano...', 'muted'))
+  else if (!everConnected) box.append(make('p', 'Connect to see what is plugged in.', 'muted'))
   else {
     for (const kind of ['input', 'output'] as const) {
       box.append(make('h3', kind === 'input' ? 'Inputs (from the piano)' : 'Outputs (tap where sound should go)'))
@@ -131,7 +130,7 @@ function renderDevices() {
           button.setAttribute('aria-pressed', String(device.id === chosen))
           button.append(make('span', name), make('small', device.id === chosen ? 'Sound goes here' : about))
           button.onclick = () => {
-            chosen = device.id
+            picked = device.id
             renderDevices()
           }
           item.append(button)
@@ -152,12 +151,14 @@ function renderDevices() {
 function renderProblem() {
   const devices = link.devices()
   let message = ''
-  if (connection && !connection.ok) {
+  if (slow) {
+    message = NO_ANSWER_MESSAGE
+  } else if (connection && !connection.ok) {
     message = problemMessage(connection.problem, platform, connection.detail)
     if (connection.problem === 'not-supported' && !window.isSecureContext) {
       message = 'This browser only allows MIDI on a secure page. Open the address that starts with https://.'
     }
-  } else if (connection?.ok) {
+  } else if (everConnected) {
     if (devices.some((d) => d.connected && d.problem)) message = problemMessage('in-use', platform)
     else if (!devices.some((d) => d.connected)) message = noDevicesMessage(platform)
     else if (sendFailed) message = 'The sound could not be sent. Check the cable, then press Look again.'
@@ -168,12 +169,19 @@ function renderProblem() {
 
 function renderConnect() {
   const button = el('connect')
-  button.textContent = connecting ? 'Connecting...' : connection?.ok ? 'Look again' : connection ? 'Try again' : 'Connect'
-  button.setAttribute('aria-disabled', String(connecting))
+  const busy = waiting && !slow
+  button.textContent = busy
+    ? 'Connecting...'
+    : slow || (connection && !connection.ok)
+      ? 'Try again'
+      : connection
+        ? 'Look again'
+        : 'Connect'
+  button.setAttribute('aria-disabled', String(busy))
   const found = link.devices().some((d) => d.connected)
-  el('status').textContent = connecting
+  el('status').textContent = busy
     ? 'If the browser asks to use MIDI, choose Allow.'
-    : connection?.ok && found
+    : !slow && connection?.ok && found
       ? 'Connected.'
       : ''
 }
@@ -186,7 +194,7 @@ function renderNote() {
   const name = el('note-name')
   name.textContent = last ? noteName(last.midi) : 'No note yet'
   name.classList.toggle('empty', !last)
-  el('note-hint').textContent = last ? '' : connection?.ok ? 'Press a key on the piano.' : 'Connect, then press a key.'
+  el('note-hint').textContent = last ? '' : everConnected ? 'Press a key on the piano.' : 'Connect, then press a key.'
   el('velocity').textContent = last ? String(last.velocity) : '–'
   el('channel').textContent = last ? String(last.channel) : '–'
   el('stamp').textContent = last ? time(last.stampedAt) : '–'
@@ -199,14 +207,13 @@ function renderNote() {
   )
   const stamps = summariseStamps(ons)
   el('stamps').textContent = ons.length
-    ? `${ons.length} ${ons.length === 1 ? 'note' : 'notes'} so far. Time stamps: ${VERDICTS[stamps.verdict]}.` +
-      (stamps.onArrival ? ' The browser only stamps notes when they arrive.' : '')
+    ? `${ons.length} ${ons.length === 1 ? 'note' : 'notes'} so far. Time stamps: ${verdictLine(stamps.verdict)}.`
     : ''
 }
 
-function renderAnswers(id: string, played: boolean, options: string[], chosenAnswer: string | null, choose: (a: string) => void) {
+function renderAnswers(id: string, attempt: SoundTry | null, options: string[]) {
   const group = el(id)
-  group.hidden = !played
+  group.hidden = !attempt || attempt.failed
   if (!group.children.length) {
     group.append(make('p', 'What did you hear?'))
     for (const option of options) {
@@ -216,23 +223,20 @@ function renderAnswers(id: string, played: boolean, options: string[], chosenAns
     }
   }
   group.querySelectorAll('button').forEach((button) => {
-    button.setAttribute('aria-pressed', String(button.textContent === chosenAnswer))
-    button.onclick = () => choose(button.textContent!)
+    button.setAttribute('aria-pressed', String(button.textContent === attempt?.answer))
+    button.onclick = () => {
+      if (attempt) attempt.answer = button.textContent
+      renderSound()
+    }
   })
 }
 
 function renderSound() {
   const ready = chosen !== null
   for (const id of ['play-note', 'play-clicks']) el(id).setAttribute('aria-disabled', String(!ready))
-  el('sound-hint').textContent = ready ? '' : connection?.ok ? 'There is no output to send sound to.' : 'Connect the piano first.'
-  renderAnswers('note-answers', notePlayed, NOTE_ANSWERS, noteHeard, (answer) => {
-    noteHeard = answer
-    renderSound()
-  })
-  renderAnswers('click-answers', clicksPlayed, CLICK_ANSWERS, clicksHeard, (answer) => {
-    clicksHeard = answer
-    renderSound()
-  })
+  el('sound-hint').textContent = ready ? '' : everConnected ? 'There is no output to send sound to.' : 'Connect the piano first.'
+  renderAnswers('note-answers', noteTry, NOTE_ANSWERS)
+  renderAnswers('click-answers', clicksTry, CLICK_ANSWERS)
 }
 
 function memoryLine(name: string, result: MemoryResult | null) {
@@ -257,59 +261,84 @@ function renderMemory() {
         : 'This browser kept data since your first visit.'
 }
 
-async function connect() {
-  if (connecting) return
-  connecting = true
-  sendFailed = false
-  renderConnect()
-  renderDevices()
-  try {
-    connection = await link.connect()
-  } catch (error) {
-    connection = { ok: false, problem: 'unknown', detail: String(error) }
-  }
-  connecting = false
+function renderAll() {
   renderConnect()
   renderDevices()
   renderNote()
 }
 
-/** Runs something that sends to the chosen output. */
-function play(action: (outputId: string) => void): boolean {
-  if (chosen === null) return false
+async function connect() {
+  if (waiting && !slow) return
+  const attempt = ++attempts
+  waiting = true
+  slow = false
+  sendFailed = false
+  clearTimeout(slowTimer)
+  slowTimer = window.setTimeout(() => {
+    slow = true
+    renderAll()
+  }, ANSWER_WAIT)
+  renderAll()
+  let result: ConnectResult
+  try {
+    result = await link.connect()
+  } catch (error) {
+    result = { ok: false, problem: 'unknown', detail: String(error) }
+  }
+  // A late failure from a Connect that was given up on says nothing new.
+  if (attempt !== attempts && !result.ok) return
+  clearTimeout(slowTimer)
+  waiting = slow = false
+  connection = result
+  everConnected ||= result.ok
+  renderAll()
+}
+
+const outputName = (id: string) => link.devices().find((d) => d.kind === 'output' && d.id === id)?.name ?? ''
+
+/** Sends to the chosen output. Returns what to record, or null when there is none. */
+function play(action: (outputId: string) => void): SoundTry | null {
+  if (chosen === null) return null
+  const attempt: SoundTry = { output: outputName(chosen), failed: false, answer: null }
   try {
     action(chosen)
-    sendFailed = false
   } catch {
-    sendFailed = true
+    attempt.failed = true
   }
+  sendFailed = attempt.failed
   renderProblem()
-  return !sendFailed
+  return attempt
 }
 
 let noteTimer: number | undefined
+/** Sends the note-off still owed by Play a note, to the output the note went to. */
+let stopNote: (() => void) | null = null
+
+function endNote() {
+  clearTimeout(noteTimer)
+  try {
+    stopNote?.()
+  } catch {
+    // Unplugged in the meantime.
+  }
+  stopNote = null
+}
 
 function playNote() {
-  const ok = play((output) => {
+  const attempt = play((output) => {
+    endNote()
     link.noteOn(output, 4, 60, 80)
     sent.push({ midi: 60, channel: 4, at: performance.now() })
-    clearTimeout(noteTimer)
-    noteTimer = window.setTimeout(() => {
-      try {
-        link.noteOff(output, 4, 60)
-      } catch {
-        // Unplugged in the meantime.
-      }
-    }, 1000)
+    stopNote = () => link.noteOff(output, 4, 60)
+    noteTimer = window.setTimeout(endNote, 1000)
   })
-  if (!ok) return
-  notePlayed = true
-  noteHeard = null
+  if (!attempt) return
+  noteTry = attempt
   renderSound()
 }
 
 function playClicks() {
-  const ok = play((output) => {
+  const attempt = play((output) => {
     const start = performance.now() + 300
     for (let i = 0; i < 4; i++) {
       const midi = i === 0 ? 76 : 77
@@ -319,9 +348,8 @@ function playClicks() {
       sent.push({ midi, channel: 10, at })
     }
   })
-  if (!ok) return
-  clicksPlayed = true
-  clicksHeard = null
+  if (!attempt) return
+  clicksTry = attempt
   renderSound()
 }
 
@@ -333,15 +361,14 @@ function report() {
     window: { width: innerWidth, height: innerHeight },
     touchPoints: navigator.maxTouchPoints || 0,
     https: location.protocol === 'https:',
-    connection,
+    connection: waiting ? 'no-answer' : connection,
+    everConnected,
     devices: link.devices(),
     notes: received,
     echoes,
-    chosenOutput: link.devices().find((d) => d.kind === 'output' && d.id === chosen)?.name ?? null,
-    notePlayed,
-    noteHeard,
-    clicksPlayed,
-    clicksHeard,
+    chosenOutput: chosen === null ? null : outputName(chosen),
+    noteTry,
+    clicksTry,
     localStore,
     database,
     wakeLock: 'wakeLock' in navigator,
@@ -384,7 +411,7 @@ link.onNote((note) => {
   })
 })
 link.onDevicesChanged(() => {
-  if (connecting) return
+  if (waiting && !slow) return
   renderConnect()
   renderDevices()
 })
@@ -396,6 +423,7 @@ el('copy').onclick = () => void copy()
 
 function hush() {
   clearTimeout(noteTimer)
+  stopNote = null
   link.silence()
 }
 addEventListener('pagehide', hush)

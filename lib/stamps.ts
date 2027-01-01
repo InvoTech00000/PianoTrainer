@@ -3,7 +3,22 @@ export interface StampSample {
   arrivedAt: number
 }
 
-export type StampVerdict = 'not-enough' | 'missing' | 'good' | 'other-clock' | 'unreliable'
+// A small lateness cannot tell a stamp made at the key press from one made on
+// arrival, so the verdict is the only claim made, and it claims no more than that.
+const VERDICT_TEXT = {
+  'not-enough': 'under 10 notes, play more',
+  missing: 'most notes have no time stamp',
+  'partly-missing': 'some notes have no time stamp',
+  'other-clock': 'steady, but counted on another clock',
+  unreliable: 'the time stamps cannot be trusted',
+  close: 'within a few ms of arriving. Cannot tell if the browser stamped the key press or the arrival',
+  good: 'made before the note reached the page',
+  late: 'notes reach the page late, or the stamps are off',
+}
+
+export type StampVerdict = keyof typeof VERDICT_TEXT
+
+export const verdictLine = (verdict: StampVerdict) => `${verdict} (${VERDICT_TEXT[verdict]})`
 
 export interface StampSummary {
   /** Notes looked at, with or without a stamp. */
@@ -14,8 +29,16 @@ export interface StampSummary {
   min: number | null
   max: number | null
   verdict: StampVerdict
-  /** Every difference is the same or next to nothing: the browser stamps on arrival. */
-  onArrival: boolean
+}
+
+function judge(count: number, missing: number, median: number, min: number, max: number): StampVerdict {
+  if (count < 10) return 'not-enough'
+  if (missing > count / 2) return 'missing'
+  if (missing > 0) return 'partly-missing'
+  if (median < -1 || median > 1000) return max - min < 60 ? 'other-clock' : 'unreliable'
+  if (min < -1) return 'unreliable'
+  if (max < 5) return 'close'
+  return median <= 30 && max < 100 ? 'good' : 'late'
 }
 
 export function summariseStamps(samples: readonly StampSample[]): StampSummary {
@@ -28,14 +51,8 @@ export function summariseStamps(samples: readonly StampSample[]): StampSummary {
   const median = late.length === 0 ? null : late.length % 2 ? late[half]! : (late[half - 1]! + late[half]!) / 2
   const min = late[0] ?? null
   const max = late[late.length - 1] ?? null
-  const onArrival =
-    late.length > 1 && (max! - min! < 1e-6 || late.every((ms) => Math.abs(ms) < 0.1))
+  // With no stamps at all, the count rules answer before the numbers are read.
+  const verdict = judge(count, missing, median ?? 0, min ?? 0, max ?? 0)
 
-  let verdict: StampVerdict
-  if (count < 10) verdict = 'not-enough'
-  else if (median === null || missing > count / 2) verdict = 'missing'
-  else if (median >= -1 && median <= 30) verdict = max! < 100 ? 'good' : 'unreliable'
-  else verdict = max! - min! < 60 ? 'other-clock' : 'unreliable'
-
-  return { count, missing, median, min, max, verdict, onArrival }
+  return { count, missing, median, min, max, verdict }
 }
