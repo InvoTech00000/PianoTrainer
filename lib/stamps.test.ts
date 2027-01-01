@@ -41,21 +41,31 @@ describe('summariseStamps', () => {
     expect(verdict(ten((i) => (i === 0 ? -2 : 10)))).toBe('unreliable')
   })
 
-  it('says close when nothing is 5 ms late, which proves nothing either way', () => {
+  it('says close when the median is under 5 ms, which proves nothing either way', () => {
     expect(verdict(ten(() => 0))).toBe('close')
     expect(verdict(ten((i) => (i % 7 === 0 ? 1 : 0)))).toBe('close')
     expect(verdict(ten((i) => (i % 5 === 0 ? 0.3 : 0.02)))).toBe('close')
     expect(verdict(ten((i) => (i === 0 ? -1 : 4.9)))).toBe('close')
   })
 
-  it('says good up to a median of 30 and a max under 100', () => {
-    expect(verdict(ten((i) => (i === 0 ? 5 : 1)))).toBe('good')
-    expect(verdict(ten((i) => (i === 0 ? 99 : 30)))).toBe('good')
+  it('does not let one slow note turn arrival stamps into good or late', () => {
+    expect(verdict([...Array(19).fill(0.05), 6])).toBe('close')
+    expect(verdict([...Array(199).fill(1), 120])).toBe('close')
   })
 
-  it('says late otherwise', () => {
-    expect(verdict(ten((i) => (i === 0 ? 100 : 10)))).toBe('late')
+  it('says good from a median of 5 to 30 with the 95th percentile under 100', () => {
+    expect(verdict(ten(() => 5))).toBe('good')
+    expect(verdict(ten((i) => (i === 0 ? 99 : 30)))).toBe('good')
+    expect(verdict([...Array(19).fill(10), 500])).toBe('good')
+  })
+
+  it('says late for a median over 30, or a 95th percentile of 100 or more', () => {
+    expect(verdict(ten(() => 30.1))).toBe('late')
     expect(verdict(ten((i) => 50 + i * 5))).toBe('late')
+    // Nearest rank: of 20 notes the 95th percentile is the 19th.
+    expect(verdict([...Array(18).fill(10), 100, 100])).toBe('late')
+    expect(verdict([...Array(18).fill(1), 100, 100])).toBe('late')
+    expect(verdict(ten((i) => (i === 0 ? 100 : 10)))).toBe('late')
   })
 })
 
@@ -64,6 +74,7 @@ describe('verdictLine', () => {
     expect(verdictLine('close')).toBe(
       'close (within a few ms of arriving. Cannot tell if the browser stamped the key press or the arrival)',
     )
+    expect(verdictLine('other-clock')).toBe('other-clock (steady, but off by a fixed amount)')
     expect(verdictLine('good')).toBe('good (made before the note reached the page)')
     expect(verdictLine('late')).toBe('late (notes reach the page late, or the stamps are off)')
   })
