@@ -1,0 +1,135 @@
+// The product owner decides what to build from the copied results, so they must never claim
+// more than the page saw. A failing test here is a bug in the page: do not weaken it.
+import { expect, test, type Page } from '@playwright/test'
+import { connect, copyResults, emit, fakePiano, line, open, PIANO, plug, sentMessages, type Stamp } from './piano'
+
+/** Plays notes inside the page with a chosen kind of time stamp. */
+async function notes(page: Page, stamps: Stamp[]) {
+  // The page's clock is held still while each note arrives, so lateness is exactly as asked.
+  await page.evaluate((list) => {
+    const real = performance.now.bind(performance)
+    for (const stamp of list) {
+      const t = real()
+      performance.now = () => t
+      ;(window as any).__piano.emit([0x90, 60, 64], stamp)
+    }
+    performance.now = real
+  }, stamps)
+  return copyResults(page)
+}
+const many = (n: number, f: (i: number) => Stamp): Stamp[] => Array.from({ length: n }, (_, i) => f(i))
+
+test.describe('time stamps that are plainly bad are not called good', () => {
+  const cases: [string, Stamp[]][] = [
+    ['missing', many(20, () => 'none')],
+    ['zero', many(20, () => 'zero')],
+    ['on the Date.now clock', many(20, () => 'date')],
+    ['constantly 200 ms late', many(20, () => ({ late: 200 }))],
+    ['jittery by 50 to 200 ms', many(20, (i) => ({ late: 50 + ((i * 37) % 151) }))],
+  ]
+  for (const [title, stamps] of cases) {
+    test(title, async ({ page }) => {
+      await open(page)
+      expect(line(await notes(page, stamps), 'Verdict')).not.toBe('Verdict: good')
+    })
+  }
+})
+
+test('half of the notes without a stamp is not "good"', async ({ page }) => {
+  await open(page)
+  const report = await notes(page, many(20, (i) => (i % 2 ? 'none' : { late: 3 })))
+  expect(line(report, 'Verdict')).not.toBe('Verdict: good')
+})
+
+// Safari rounds performance.now() to 1 ms. A browser that only stamps on arrival then gives
+// differences of 0 ms, and now and then 1 ms.
+test('stamp-on-arrival on a 1 ms clock is not reported as "Stamped on arrival: no"', async ({ page }) => {
+  await open(page)
+  const report = await notes(page, many(20, (i) => ({ late: i % 7 === 0 ? 1 : 0 })))
+  expect(line(report, 'Stamped on arrival')).not.toBe('Stamped on arrival: no')
+})
+
+test('stamp-on-arrival with 0.3 ms of handling time is not reported as "no"', async ({ page }) => {
+  await open(page)
+  const report = await notes(page, many(20, (i) => ({ late: i % 5 === 0 ? 0.3 : 0.02 })))
+  expect(line(report, 'Stamped on arrival')).not.toBe('Stamped on arrival: no')
+})
+
+test('stamps the page itself says were made on arrival are not also called "good"', async ({ page }) => {
+  await open(page)
+  const report = await notes(page, many(20, () => 'now'))
+  expect(line(report, 'Stamped on arrival')).toContain('yes')
+  expect(line(report, 'Verdict')).not.toBe('Verdict: good')
+})
+
+test('a Connect that never answers is not reported as "Not tested"', async ({ page }) => {
+  await fakePiano(page, { mode: 'hang' })
+  await page.goto('/')
+  await page.locator('#connect').click()
+  await expect(page.locator('#connect')).toHaveText('Connecting...')
+  expect(line(await copyResults(page), 'Connect:')).not.toBe('Connect: Not tested')
+})
+
+test('the Roland plugged in after Connect takes over from the computer synth', async ({ page }) => {
+  await open(page, { ports: [PIANO[1]!] })
+  await page.evaluate((p) => (window as any).__piano.add(p), PIANO[2]!)
+  await expect(page.locator('button.output[aria-pressed="true"]')).toContainText('Roland')
+})
+
+test('after unplug and replug, sound goes to the Roland again', async ({ page }) => {
+  await open(page)
+  await plug(page, 'out1', false)
+  await plug(page, 'out1', true)
+  await page.locator('#play-note').click()
+  expect((await sentMessages(page))[0]!.id).toBe('out1')
+})
+
+test('an answer is reported with the output it was heard on', async ({ page }) => {
+  await open(page)
+  await page.getByRole('button', { name: /Wavetable/ }).click()
+  await page.locator('#play-note').click()
+  await page.getByRole('button', { name: 'Heard it' }).click()
+  await page.getByRole('button', { name: /Roland/ }).click()
+  const report = await copyResults(page)
+  expect(line(report, 'Play a note')).toContain('Wavetable')
+})
+
+test('a send that fails is not reported as "Not tested"', async ({ page }) => {
+  await open(page)
+  await page.evaluate(async () => {
+    const access: any = await navigator.requestMIDIAccess()
+    access.outputs.get('out1').send = () => {
+      throw new Error('broken')
+    }
+  })
+  await page.locator('#play-note').click()
+  await expect(page.locator('#problem')).toContainText('could not be sent')
+  expect(line(await copyResults(page), 'Play a note')).not.toBe('Play a note: Not tested')
+})
+
+test('notes already received stay in the report when Look again fails', async ({ page }) => {
+  await open(page)
+  await emit(page, [0x90, 60, 64])
+  await page.evaluate(() => {
+    navigator.requestMIDIAccess = () => Promise.reject(new DOMException('gone', 'InvalidStateError'))
+  })
+  await connect(page)
+  expect(line(await copyResults(page), 'Notes received')).toBe('Notes received: 1')
+})
+
+test('changing output within a second of Play a note leaves no note sounding', async ({ page }) => {
+  await open(page)
+  await page.locator('#play-note').click()
+  await page.getByRole('button', { name: /Wavetable/ }).click()
+  await page.locator('#play-note').click()
+  await page.waitForTimeout(1300)
+  const offs = (await sentMessages(page)).filter((m) => (m.data[0]! & 0xf0) === 0x80).map((m) => m.id)
+  expect(offs).toContain('out1')
+})
+
+// 50 to 100 ms late, on the page's own clock: neither steady nor another clock.
+test('jittery stamps are not called "other-clock" (shown as "steady")', async ({ page }) => {
+  await open(page)
+  const report = await notes(page, many(20, (i) => ({ late: 50 + ((i * 13) % 51) })))
+  expect(line(report, 'Verdict')).not.toBe('Verdict: other-clock')
+})
