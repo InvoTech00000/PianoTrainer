@@ -41,7 +41,7 @@ export interface MidiLink {
   /** Both return a function that stops listening. */
   onNote(listener: (note: PianoNote) => void): () => void
   onDevicesChanged(listener: () => void): () => void
-  /** Leave `at` out to play now. */
+  /** Leave `at` out to play now. Both throw when that output is missing or unplugged. */
   noteOn(outputId: string, channel: number, midi: number, velocity: number, at?: number): void
   noteOff(outputId: string, channel: number, midi: number, at?: number): void
   /** Stops everything this app is sounding, on every output. */
