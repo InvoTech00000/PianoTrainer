@@ -18,7 +18,7 @@ async function notes(page: Page, stamps: Stamp[]) {
   return copyResults(page)
 }
 const CLOSE =
-  'Verdict: close (within a few ms of arriving. Cannot tell if the browser stamped the key press or the arrival)'
+  'Verdict: close (usually within a few ms of arriving. Cannot tell if the browser stamped the key press or the arrival)'
 
 const many = (n: number, f: (i: number) => Stamp): Stamp[] => Array.from({ length: n }, (_, i) => f(i))
 
@@ -154,3 +154,29 @@ test('one slower note among stamps made on arrival does not make them "good"', a
   const report = await notes(page, many(20, (i) => ({ late: i === 0 ? 6 : 0.05 })))
   expect(line(report, 'Verdict')).toBe(CLOSE)
 })
+
+// 9 of 20 notes 90 ms late must not read as on time.
+test('a run with 9 of 20 notes 90 ms late is "late"', async ({ page }) => {
+  await open(page)
+  const report = await notes(page, many(20, (i) => ({ late: i < 9 ? 90 : 1 })))
+  expect(line(report, 'Verdict')).toBe('Verdict: late (notes reach the page late, or the stamps are off)')
+})
+
+const limits: [string, number, Stamp[]][] = [
+  ['close', 20, many(20, () => ({ late: 4.9 }))],
+  ['good', 20, many(20, () => ({ late: 5 }))],
+  ['good', 20, many(20, () => ({ late: 30 }))],
+  ['late', 20, many(20, () => ({ late: 31 }))],
+  ['close', 20, many(20, (i) => ({ late: i < 1 ? 500 : 1 }))],
+  // The 95th percentile: with 20 notes, the second worst. Over 30 ms is late.
+  ['close', 20, many(20, (i) => ({ late: i < 2 ? 30 : 1 }))],
+  ['late', 20, many(20, (i) => ({ late: i < 2 ? 31 : 1 }))],
+]
+for (const [verdict, count, stamps] of limits) {
+  const late = stamps.map((s) => (s as { late: number }).late)
+  test(`${count} notes, ${late.filter((ms) => ms === late[0]).length} at ${late[0]} ms, rest ${late.at(-1)} ms late: ${verdict}`, async ({ page }) => {
+    await open(page)
+    const report = await notes(page, stamps)
+    expect(line(report, 'Verdict')).toMatch(new RegExp(`^Verdict: ${verdict} \\(`))
+  })
+}
